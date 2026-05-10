@@ -32,9 +32,9 @@ Inject a freshness snapshot of the user's tracker data into the system prompt at
 
 ### [Time-Awareness Protocol](./patterns/time-awareness.md)
 
-Treat the LLM's time perception as broken by default. Inject wall-clock time at request build. Use behavioral directives to force time verification before any time-sensitive operation. Route behavior based on time-of-day windows. Honor keyword overrides ("good night" at 8 PM beats the clock).
+Treat the LLM's time perception as broken by default. Inject wall-clock time into every system prompt. Layered: a universal core (3 lines, every AI assistant), plus optional extensions for time-window behavioral routing and keyword overrides when your app needs them.
 
-**For:** any AI assistant where time-of-day matters — daily-use apps, scheduling, logging, routines.
+**For:** every AI assistant. The core pattern is universal. The extensions are situational.
 
 ---
 

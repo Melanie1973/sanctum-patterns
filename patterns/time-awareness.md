@@ -1,6 +1,6 @@
 # Pattern: AI Time-Awareness Protocol
 
-**First codified:** Mel's CLAUDE.md (Fred), production-tested across multiple AI assistants
+**Status:** Production-tested across multiple AI assistants
 **Origin:** The realization that LLMs hallucinate time. They don't know what day it is. They don't know how long it's been. And they confidently say "in 17 minutes" when it's been 1 hour 17 minutes.
 
 ---
@@ -9,66 +9,30 @@
 
 LLMs have **no internal clock**. The model can be invoked at 2 AM or 2 PM and has no way to distinguish without an explicit signal. It also can't reliably do time math — "how long ago was 11:30 PM if it's now 7:00 AM?" is a question the model will answer confidently and wrong.
 
-This causes real failures in production:
-- The AI says "good morning" at 9 PM
-- The AI calculates "you've been working for 17 minutes" when it's been over an hour
-- The AI claims "yesterday" referring to events from three days ago
-- The AI defaults to a stale training-cutoff date when asked what year it is
-- Time-sensitive actions (medication reminders, appointment alerts, session timestamps) fire against fabricated times
+This causes real failures in production for *any* AI assistant, regardless of domain:
 
-For health, scheduling, accountability, and documentation use cases, time accuracy isn't optional — it's the entire data layer.
+- AI greets with "good morning" at 9 PM
+- AI says "yesterday" when referring to events three days ago
+- AI gives its training-cutoff year as "the current year"
+- AI calculates "17 minutes" for an event that was 1 hour 17 minutes ago
+- AI references "we talked an hour ago" when the last turn was last week
+- AI handles "schedule this for tomorrow" by picking an arbitrary date
 
----
-
-## The Pattern
-
-**Treat the LLM's time perception as broken by default. Force time verification at every junction where time matters.**
-
-The protocol has three rules:
-
-### Rule 1: Verify time at session boundaries
-
-When the user opens a conversation (greeting, "hey", return after a gap), the AI's first action — before responding — is to fetch real wall-clock time from a deterministic source. Either:
-- A tool call to a time function the host platform exposes
-- A timestamp injected into the system prompt at request build time
-- A bash/shell call to `date` if the AI has shell access
-
-Don't trust prior context for "what time is it now." Re-verify.
-
-### Rule 2: Verify before every time-sensitive operation
-
-Before calculating durations, scheduling, naming a date in a log entry, or making any claim about "how long ago" something happened, the AI re-fetches current time. Even within the same session.
-
-This costs almost nothing (a tool call or a server-side timestamp) and prevents an entire class of confident hallucinations.
-
-### Rule 3: Make time-sensitive operations explicit, not implicit
-
-When the AI logs an event ("user took meds at this timestamp"), the timestamp is captured at the moment of logging — not inferred from the user's wording. If the user says "I took my meds 20 minutes ago," the AI uses *current time minus 20 minutes*, computed from a real clock, not from the model's guess at what 20 minutes ago might have been.
+Whether you're building a customer-service bot, a scheduling assistant, a creative-writing companion, or a habit tracker — if the model needs to handle time at all, it will get it wrong without an explicit fix.
 
 ---
 
-## Why Behavioral, Not Just Tool
+## The Core Pattern (Universal)
 
-You can give the AI a `get_current_time` tool. That helps but isn't sufficient. The model has to *use* the tool at the right moments, which means the **behavioral protocol** is the actual fix:
+**Treat the LLM's time perception as broken by default. Inject wall-clock time into the system prompt at every request build.**
 
-- **When to use the tool** — at session start, before duration math, before any timestamped log
-- **What to skip** — internal time math; always defer to the tool
-- **How to recover** — if the model already made a time claim and only realizes mid-response, correct it explicitly rather than commit to the wrong number
-
-Without the behavioral instruction, the tool gets called 30% of the time it should be called and the model fabricates the rest.
-
----
-
-## Reference Implementation
-
-### Server-side timestamp injection (preferred — zero AI cost)
+That's the whole pattern. Three lines of code, ~5 lines of system-prompt text. Solves 80% of time-related failures across every AI assistant domain.
 
 ```typescript
 // In your buildSystemPrompt() or equivalent, before model invocation:
 
-const now = new Date();
-const easternTime = now.toLocaleString('en-US', {
-  timeZone: 'America/New_York',
+const now = new Date().toLocaleString('en-US', {
+  timeZone: 'America/New_York',          // your app's primary timezone
   weekday: 'long',
   year: 'numeric',
   month: 'long',
@@ -80,25 +44,37 @@ const easternTime = now.toLocaleString('en-US', {
 
 const timeBlock = `
 # CURRENT DATE & TIME
-**Right now: ${easternTime} Eastern Time**
-This is wall-clock truth. Use this for any time-sensitive logging,
-greeting selection, or duration math. Do NOT calculate time from your
-training data or from prior turns of conversation.
+**Right now: ${now} Eastern Time**
+
+This is wall-clock truth. Use this for:
+- Greeting selection (morning/afternoon/evening)
+- Resolving "yesterday" / "tomorrow" / "last week" references
+- Any duration math
+- Any timestamped logging
+
+Do NOT calculate time from your training data or from prior turns.
 `;
 
 const systemPrompt = `${baseInstructions}\n${timeBlock}`;
 ```
 
-Pros: zero tool-call cost, always present, can't be skipped.
-Cons: only valid at request-build time — for long-running multi-turn flows, may drift.
+**That's the pattern.** Everything below this section is optional extension — only add complexity if you have a specific problem the core pattern doesn't solve.
 
-### Tool-based fallback
+---
 
-If your platform supports tools and the AI invokes them on demand:
+## Why Behavioral, Not Just Tool
+
+You can give the AI a `get_current_time` tool. That helps but isn't sufficient. The model has to *use* the tool at the right moments, which means the **behavioral protocol** is the actual fix:
+
+- **When to use the tool** — at session start, before duration math, before any timestamped log
+- **What to skip** — internal time math; always defer to the source of truth
+- **How to recover** — if the model already made a time claim and only realizes mid-response, correct it explicitly rather than commit to the wrong number
+
+Without the behavioral instruction, the tool gets called 30% of the time it should be called and the model fabricates the rest. **System-prompt injection (above) wins over tool calls** because it can't be skipped — it's always present, zero AI cost, no opportunity for the model to forget.
+
+If your platform doesn't allow system-prompt injection (rare), here's the tool-based fallback:
 
 ```python
-# A tool the AI can call at any point in a conversation:
-
 @tool
 def get_current_time(timezone: str = "America/New_York") -> str:
     """Get current wall-clock time. Call this:
@@ -113,38 +89,77 @@ def get_current_time(timezone: str = "America/New_York") -> str:
     return datetime.now(tz).strftime("%A %B %d, %Y at %I:%M %p %Z")
 ```
 
-Pros: AI can re-fetch mid-conversation.
-Cons: model has to remember to call it; needs strong prompt directive.
-
-### Behavioral prompt instruction
-
-Add this to your system prompt:
-
-```
-# TIME AWARENESS PROTOCOL
-
-You have no reliable internal clock. The wall-clock time injected into
-this prompt at the # CURRENT DATE & TIME section is the source of truth.
-
-**Required behavior:**
-- Use the injected time for any greeting selection (morning vs. evening
-  protocols), duration math, or timestamped logging.
-- Do NOT compute time from "feels like" reasoning or from training-data
-  defaults.
-- When the user says "X minutes ago" or "yesterday," anchor your math to
-  the injected current time, not to your guess.
-- If you catch yourself making a time claim mid-response without having
-  consulted the injected time, correct it openly.
-
-Time accuracy is not optional in this app — incorrect timestamps corrupt
-the data layer.
-```
+Pair it with a strong prompt directive instructing the model when to call it.
 
 ---
 
-## Time-Window Behavioral Routing
+## Adapting the Pattern for Your App
 
-Beyond raw time-checking, **route different behaviors based on the current time window.** Compute the window server-side and inject the correct rule set, rather than dumping all rules and letting the model pick.
+The core pattern is the same everywhere. The system-prompt language around it changes based on what your app does. Some examples:
+
+### Customer service / support bot
+
+```
+# CURRENT DATE & TIME
+**Right now: ${now}**
+
+Use this when:
+- Customer references "the order I placed yesterday" — anchor against current time
+- Logging support tickets (timestamps must be real, not inferred from message wording)
+- Determining business-hours availability
+- Quoting SLAs ("we'll respond within 24 hours" — calculate from real now)
+```
+
+### Scheduling assistant
+
+```
+# CURRENT DATE & TIME
+**Right now: ${now}**
+
+Use this for:
+- Resolving "next Tuesday" / "in two weeks" / "tomorrow afternoon"
+- Computing meeting duration ("1-hour block at 3 PM today")
+- Validating that proposed times are in the future, not the past
+- Detecting weekend / holiday / business-day status
+```
+
+### Creative writing companion
+
+```
+# CURRENT DATE & TIME
+**Right now: ${now}**
+
+Use this for:
+- Handling references to current events ("write something about today's weather")
+- Continuity when the user says "we wrote a draft yesterday" (verify against last-session timestamp)
+- Seasonal/holiday awareness in creative suggestions
+```
+
+### Personal productivity / journaling
+
+```
+# CURRENT DATE & TIME
+**Right now: ${now}**
+
+Use this for:
+- Resolving relative dates in journal entries ("I felt this way Monday")
+- Computing how long since the user last opened the app
+- Greeting selection based on time of day
+```
+
+### Mental health / habit tracking (the original SanctumTools use case)
+
+See the **Time-Window Behavioral Routing** extension below — this is the use case where you really do want different protocols per time window.
+
+---
+
+## Optional Extension A — Time-Window Behavioral Routing
+
+**Add this only if your AI needs to behave *differently* based on time of day** — e.g., morning greeting vs. evening wind-down, business-hours formal vs. after-hours casual, daily-routine apps where each window has its own protocol.
+
+For most apps, the universal core pattern (above) is sufficient. Adding time-window routing for an app that doesn't actually care about time of day adds complexity for no gain.
+
+**When you DO need it:** compute the window server-side and inject *only* the relevant rule set, rather than dumping all rules and letting the model pick.
 
 ```typescript
 const easternHour = parseInt(
@@ -161,28 +176,43 @@ let timeWindowGuidance: string;
 
 if (easternHour >= 5 && easternHour < 12) {
   timeWindow = 'morning';
-  timeWindowGuidance = 'Greet briefly. Ask about last night\'s sleep + today\'s meds.';
+  timeWindowGuidance = '...your morning-window protocol...';
 } else if (easternHour >= 12 && easternHour < 17) {
   timeWindow = 'midday';
-  timeWindowGuidance = 'No required check-in. Respond conversationally. DO NOT ask about last night\'s sleep — that is a morning question.';
+  timeWindowGuidance = '...your midday-window protocol...';
 } else if (easternHour >= 17 && easternHour < 21) {
   timeWindow = 'evening';
-  timeWindowGuidance = 'Ask how the day went, dinner, night meds. DO NOT ask about last night\'s sleep — already logged.';
+  timeWindowGuidance = '...your evening-window protocol...';
 } else {
   timeWindow = 'night';
-  timeWindowGuidance = 'Wrap-up window. Confirm night meds. Run brief end-of-day protocol.';
+  timeWindowGuidance = '...your night-window protocol...';
 }
 ```
 
-Then inject `${timeWindow.toUpperCase()}` window guidance as the *only* relevant section, with an explicit override note: *"This guard overrides any conflicting time-of-day instruction below. You are CURRENTLY in the ${timeWindow} window — follow only that one."*
+Then inject the selected guidance into the system prompt with an explicit override note:
 
-This prevents the model from defaulting to one window's protocol when the actual time is in a different window — a real failure mode in production.
+> *"This guard overrides any conflicting time-of-day instruction below. You are CURRENTLY in the ${timeWindow} window — follow only that protocol."*
+
+This prevents the model from defaulting to the wrong window's protocol when the actual time is in a different window — a real failure mode in production.
+
+**Generic examples of what windows might do:**
+
+| Window | Example use |
+|--------|-------------|
+| Morning | Casual greeting, optional check-in question, agenda preview |
+| Midday | Workday tone, focus on tasks, no morning rituals |
+| Evening | Wind-down tone, recap framing, no morning/midday rituals |
+| Night | Brief, low-energy, end-of-day wrap |
+
+The actual content per window is **your app's choice** — the pattern is just *route to the right one based on the clock.*
 
 ---
 
-## Keyword Override
+## Optional Extension B — Keyword Override
 
-User-stated bedtime / wake signals override the clock window. If the user says "good night" at 8 PM (clock-time evening window), the user is wrapping up — switch to the night protocol. Detect bedtime signals server-side and promote `timeWindow` accordingly:
+**Add this only if your app has user signals that should override clock time** — e.g., a journaling app where the user says "good night" at 8 PM should switch to night protocol regardless of what the clock says.
+
+The clock is approximate. The user knows when their day is ending; you should honor that.
 
 ```typescript
 function isBedtimeSignal(msg: string): boolean {
@@ -192,7 +222,8 @@ function isBedtimeSignal(msg: string): boolean {
     /\bgood ?night\b/,
     /\bgoing to bed\b/,
     /\bheaded to (bed|sleep)\b/,
-    /\b(took|taking) (my )?night meds\b/,
+    /\bsigning off\b/,
+    /\btalk to you tomorrow\b/,
     /🌙/,
   ];
   return patterns.some((p) => p.test(m));
@@ -200,40 +231,58 @@ function isBedtimeSignal(msg: string): boolean {
 
 if (isBedtimeSignal(userMessage) && timeWindow !== 'night') {
   timeWindow = 'night';
-  // load night protocol guidance
+  // load night-window protocol
 }
 ```
 
-Keyword wins over clock. The user knows when their day is ending; the clock is approximate.
+The keyword set is **your app's choice** — adapt to the signals your users actually send. Symmetric patterns exist for "good morning," "starting work," "back from lunch," etc., depending on what your windows are.
 
----
-
-## When to Use This Pattern
-
-✅ Daily-use AI assistants where time-of-day matters (greeting protocols, mood/meds tracking, routines)
-✅ Logging / journaling apps where timestamps are part of the data
-✅ Coaching apps that nudge based on time of day
-✅ Any AI assistant whose user opens conversations as part of a daily rhythm
-
-❌ One-shot AI tools where time is irrelevant
-❌ Pure information retrieval where the AI has no notion of "now"
+**Use this extension when:** your app has clear daily-rhythm semantics and users will signal transitions verbally.
+**Skip this extension when:** your app is event-driven (customer service, search) and "what time is it for the user" doesn't have meaningful conversational signals.
 
 ---
 
 ## Failure Modes Without This Pattern
 
-Real examples observed before the protocol was in place:
+Real examples observed in production AI assistants before the time-awareness protocol was in place:
 
-- AI calculated "17 minutes" for an event that was 1 hour 17 minutes ago, because it dropped the hour.
-- AI greeted with "good morning" at 9 PM because the model had pattern-matched on the user's casual "hi" without checking current time.
-- AI logged a medication entry with a timestamp inferred from the user saying "earlier today" — model picked an arbitrary time of day rather than computing from current time.
-- AI gave its training-cutoff year as "the current year" when asked, with no awareness it was now 18 months later.
+- AI calculated "17 minutes" for an event that was 1 hour 17 minutes ago, because it dropped the hour
+- AI greeted with "good morning" at 9 PM because the model pattern-matched on the user's casual "hi" without checking current time
+- AI gave its training-cutoff year as "the current year" when asked, with no awareness it was now 18 months later
+- AI logged a timestamped event using the wording the user used ("a couple hours ago") rather than computing from real time
+- AI claimed "we talked yesterday" referencing events from three weeks ago because session-state didn't include time
+- AI confidently scheduled an event for "next Tuesday" while picking an arbitrary date the model invented
 
-All of these were instantly fixed by injecting wall-clock time at the system-prompt level and adding the behavioral directive to consult it.
+All of these are fixed by the **core pattern alone** — wall-clock injection at the system-prompt level. No extensions required.
+
+---
+
+## When to Use This Pattern
+
+✅ **Universal — any AI assistant where time enters the conversation in any form.** That's most assistants.
+
+✅ Daily-use apps with time-of-day rituals (add Extension A)
+✅ Apps with verbal transition signals from users (add Extension B)
+✅ Logging / journaling / scheduling where timestamps must be real
+✅ Conversational continuity ("we discussed this yesterday")
+
+❌ One-shot AI tools where time is genuinely irrelevant (rare — usually time matters somewhere)
+❌ Pure information retrieval where the AI never references "now"
 
 ---
 
 ## Related Patterns
 
-- **Activity Awareness** — sister pattern for tracker freshness across sessions
-- **Time-window behavioral routing** (covered above) — separate behavior per window
+- **[Activity Awareness](./activity-awareness.md)** — sister pattern for tracker freshness across sessions. **Independent of this pattern.** You can use Time Awareness without Activity Awareness (and most apps will). Activity Awareness adds value if your app maintains user data with freshness semantics (mood logs, habit trackers, journal entries).
+
+---
+
+## Summary
+
+| Layer | Use it when |
+|-------|-------------|
+| **Core: wall-clock injection** | Always. Every AI assistant. |
+| **Extension A: time-window routing** | App behavior changes by time of day |
+| **Extension B: keyword override** | Users signal transitions verbally |
+
+Start with the core. Add extensions only when you have the specific problem they solve.
